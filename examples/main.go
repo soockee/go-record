@@ -42,7 +42,7 @@ func main() {
 	ctx, cancel := setupSignalHandling()
 	defer cancel()
 	if config.ASIOFrames != 0 {
-		if err := record.PassthroughASIO(config.ASIODriver, config.ASIOFrames, ctx); err != nil {
+		if err := record.PassthroughASIO(config.ASIODriver, config.ASIOFrames, nil, ctx); err != nil {
 			slog.Error("ASIO passthrough", slog.Any("error", err))
 			os.Exit(1)
 		}

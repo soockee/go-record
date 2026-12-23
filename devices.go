@@ -3,6 +3,7 @@ package record
 import (
 	"fmt"
 
+	"github.com/go-ole/go-ole"
 	"github.com/moutend/go-wca/pkg/wca"
 )
 
@@ -59,6 +60,28 @@ func ListDevices(mmde *wca.IMMDeviceEnumerator, deviceType DeviceType, deviceSta
 		devices = append(devices, &Device{Name: pv, Device: device})
 	}
 	return devices
+}
+
+// CaptureDevices returns the names of the active recording devices.
+func CaptureDevices() ([]string, error) {
+	uninit, err := initCOM(ole.COINIT_MULTITHREADED)
+	if err != nil {
+		return nil, err
+	}
+	defer uninit()
+
+	var mmde *wca.IMMDeviceEnumerator
+	if err := wca.CoCreateInstance(wca.CLSID_MMDeviceEnumerator, 0, wca.CLSCTX_ALL, wca.IID_IMMDeviceEnumerator, &mmde); err != nil {
+		return nil, fmt.Errorf("failed to create device enumerator: %w", err)
+	}
+	defer mmde.Release()
+
+	var names []string
+	for _, device := range ListDevices(mmde, ECapture, DEVICE_STATE_ACTIVE) {
+		names = append(names, device.Name.String())
+		device.Device.Release()
+	}
+	return names, nil
 }
 
 func FindDeviceByName(mmde *wca.IMMDeviceEnumerator, deviceName string, deviceType DeviceType, deviceState DeviceState) (*Device, error) {

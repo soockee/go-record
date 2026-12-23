@@ -142,8 +142,12 @@ go run ./examples -asio 64
 For playing live, use `PassthroughASIO`. It needs the ASIO driver of your audio interface and plays the mix of all inputs on every output, inside the driver's callback. Do not use it with an interface that has loopback inputs enabled, they would feed back. On a Focusrite USB interface the driver reports a 7.8 ms round trip at 64 frames and 5.5 ms at 32. The driver may keep the buffer size you choose for other applications too.
 
 ```go
-err := record.PassthroughASIO("Focusrite USB ASIO", 64, ctx)
+err := record.PassthroughASIO("Focusrite USB ASIO", 64, nil, ctx)
 ```
+
+A buffer size of `0` keeps the size set in the driver's control panel. `ASIODrivers()` and `CaptureDevices()` return the names you can use.
+
+Pass an `AudioStream` instead of `nil` to listen in on the mix, for example with a tuner.
 
 ## Platforms
 
