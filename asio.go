@@ -157,7 +157,8 @@ func asioMessage(selector, value, _, _ uintptr) uintptr {
 // PassthroughASIO plays the mix of an ASIO driver's inputs on all its outputs
 // until ctx is cancelled. It mixes inside the driver's callback, so it adds no
 // latency of its own. bufferFrames is the size the driver should use, or 0 for
-// the size set in its control panel; smaller is faster but drops out sooner. Only one can run per process.
+// the size set in its control panel; smaller is faster but drops out sooner.
+// Only one can run per process.
 //
 // If tap is not nil, it receives the mix as mono 32-bit PCM, for example for a
 // tuner, and is closed at the end.
@@ -187,10 +188,6 @@ func PassthroughASIO(driverName string, bufferFrames int, tap *AudioStream, ctx 
 	}
 	defer d.call(asioRelease)
 
-	if d.call(asioInit, 0) != 1 {
-		return fmt.Errorf("failed to initialize ASIO driver: %s", d.lastError())
-	}
-
 	var minSize, maxSize, preferred, granularity int32
 	if rc := d.call(asioGetBufferSize, uintptr(unsafe.Pointer(&minSize)), uintptr(unsafe.Pointer(&maxSize)),
 		uintptr(unsafe.Pointer(&preferred)), uintptr(unsafe.Pointer(&granularity))); rc != 0 {
@@ -203,27 +200,9 @@ func PassthroughASIO(driverName string, bufferFrames int, tap *AudioStream, ctx 
 		return fmt.Errorf("ASIO buffer size %d is outside the driver's range %d to %d", bufferFrames, minSize, maxSize)
 	}
 
-	var inputs, outputs int32
-	if rc := d.call(asioGetChannels, uintptr(unsafe.Pointer(&inputs)), uintptr(unsafe.Pointer(&outputs))); rc != 0 {
-		return fmt.Errorf("failed to get ASIO channels: %s (%d)", d.lastError(), rc)
-	}
-	pairs := int(min(inputs, outputs))
-	if pairs == 0 {
-		return errors.New("ASIO driver needs at least one input and one output")
-	}
-
-	infos := make([]asioBufferInfo, 0, 2*pairs)
-	for ch := range int32(pairs) {
-		for _, isInput := range []int32{1, 0} {
-			info := asioChannelInfo{channel: ch, isInput: isInput}
-			if rc := d.call(asioGetChannelInfo, uintptr(unsafe.Pointer(&info))); rc != 0 {
-				return fmt.Errorf("failed to get ASIO channel info: %s (%d)", d.lastError(), rc)
-			}
-			if info.sampleType != asioInt32LSB {
-				return fmt.Errorf("unsupported ASIO sample type %d", info.sampleType)
-			}
-			infos = append(infos, asioBufferInfo{isInput: isInput, channel: ch})
-		}
+	infos, err := d.channelPairs()
+	if err != nil {
+		return err
 	}
 
 	if rc := d.call(asioCreateBuffers, uintptr(unsafe.Pointer(&infos[0])), uintptr(len(infos)),
@@ -283,8 +262,9 @@ func PassthroughASIO(driverName string, bufferFrames int, tap *AudioStream, ctx 
 	}
 }
 
-// ASIODrivers returns the names of the installed ASIO drivers. A driver can be
-// installed without its device being connected.
+// ASIODrivers returns the names of the ASIO drivers that PassthroughASIO can use
+// now. It tries each installed driver, because many are installed without their
+// device being connected. It fails while PassthroughASIO is running.
 func ASIODrivers() ([]string, error) {
 	key, err := registry.OpenKey(registry.LOCAL_MACHINE, `SOFTWARE\ASIO`, registry.ENUMERATE_SUB_KEYS)
 	if errors.Is(err, registry.ErrNotExist) {
@@ -294,9 +274,38 @@ func ASIODrivers() ([]string, error) {
 		return nil, fmt.Errorf("failed to list ASIO drivers: %w", err)
 	}
 	defer key.Close()
-	return key.ReadSubKeyNames(-1)
+	installed, err := key.ReadSubKeyNames(-1)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list ASIO drivers: %w", err)
+	}
+
+	if !asioMu.TryLock() {
+		return nil, errors.New("an ASIO driver is already running")
+	}
+	defer asioMu.Unlock()
+	uninit, err := initCOM(ole.COINIT_APARTMENTTHREADED)
+	if err != nil {
+		return nil, err
+	}
+	defer uninit()
+
+	var usable []string
+	for _, name := range installed {
+		d, err := openASIO(name)
+		if err == nil {
+			_, err = d.channelPairs()
+			d.call(asioRelease)
+		}
+		if err != nil {
+			slog.Debug("ASIO driver skipped", slog.String("driver", name), slog.Any("error", err))
+			continue
+		}
+		usable = append(usable, name)
+	}
+	return usable, nil
 }
 
+// openASIO loads and initializes a driver, which fails if its device is not connected.
 func openASIO(driverName string) (*asioDriver, error) {
 	key, err := registry.OpenKey(registry.LOCAL_MACHINE, `SOFTWARE\ASIO\`+driverName, registry.QUERY_VALUE)
 	if err != nil {
@@ -319,7 +328,39 @@ func openASIO(driverName string) (*asioDriver, error) {
 		uintptr(unsafe.Pointer(guid)), uintptr(unsafe.Pointer(&d))); hr != 0 {
 		return nil, fmt.Errorf("failed to load ASIO driver: %w", ole.NewError(hr))
 	}
+	if d.call(asioInit, 0) != 1 {
+		defer d.call(asioRelease)
+		return nil, fmt.Errorf("failed to initialize ASIO driver: %s", d.lastError())
+	}
 	return d, nil
+}
+
+// channelPairs returns as many inputs as outputs, or an error if the driver has
+// none or uses a sample format that PassthroughASIO does not support.
+func (d *asioDriver) channelPairs() ([]asioBufferInfo, error) {
+	var inputs, outputs int32
+	if rc := d.call(asioGetChannels, uintptr(unsafe.Pointer(&inputs)), uintptr(unsafe.Pointer(&outputs))); rc != 0 {
+		return nil, fmt.Errorf("failed to get ASIO channels: %s (%d)", d.lastError(), rc)
+	}
+	pairs := int(min(inputs, outputs))
+	if pairs == 0 {
+		return nil, errors.New("ASIO driver needs at least one input and one output")
+	}
+
+	infos := make([]asioBufferInfo, 0, 2*pairs)
+	for ch := range int32(pairs) {
+		for _, isInput := range []int32{1, 0} {
+			info := asioChannelInfo{channel: ch, isInput: isInput}
+			if rc := d.call(asioGetChannelInfo, uintptr(unsafe.Pointer(&info))); rc != 0 {
+				return nil, fmt.Errorf("failed to get ASIO channel info: %s (%d)", d.lastError(), rc)
+			}
+			if info.sampleType != asioInt32LSB {
+				return nil, fmt.Errorf("unsupported ASIO sample type %d", info.sampleType)
+			}
+			infos = append(infos, asioBufferInfo{isInput: isInput, channel: ch})
+		}
+	}
+	return infos, nil
 }
 
 func (d *asioDriver) lastError() string {

@@ -145,7 +145,7 @@ For playing live, use `PassthroughASIO`. It needs the ASIO driver of your audio 
 err := record.PassthroughASIO("Focusrite USB ASIO", 64, nil, ctx)
 ```
 
-A buffer size of `0` keeps the size set in the driver's control panel. `ASIODrivers()` and `CaptureDevices()` return the names you can use.
+A buffer size of `0` keeps the size set in the driver's control panel. `ASIODrivers()` and `CaptureDevices()` return the names that work right now.
 
 Pass an `AudioStream` instead of `nil` to listen in on the mix, for example with a tuner.
 
