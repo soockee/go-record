@@ -3,11 +3,12 @@
 [![Go Reference](https://pkg.go.dev/badge/github.com/soockee/go-record.svg)](https://pkg.go.dev/github.com/soockee/go-record)
 [![Build Status](https://github.com/soockee/go-record/actions/workflows/test.yml/badge.svg)](https://github.com/soockee/go-record/actions?query=workflow%3Atest)
 
-A library to capture and render audio using WASAPI.
+A library to capture and render audio using WASAPI, with a low-latency ASIO passthrough.
 
 - [go-record](#go-record)
   - [Overview](#overview)
   - [Example](#example)
+  - [Latency](#latency)
   - [Platforms](#platforms)
   - [Prerequisite](#prerequisite)
     - [Windows](#windows)
@@ -77,10 +78,10 @@ func runTasks(ctx context.Context, cancel context.CancelFunc, config AppConfig) 
         Task func(context.Context) error
     }{
         {"Audio Capture Stream", func(ctx context.Context) error {
-            return record.Capture(audiostream, config.CaptureDevice, ctx)
+            return record.Capture(audiostream, config.CaptureDevice, 0, ctx)
         }},
         {"Audio Rendering", func(ctx context.Context) error {
-            return record.Render(audiostream, config.OutputDevice, ctx)
+            return record.Render(audiostream, config.OutputDevice, 0, ctx)
         }},
     }
 
@@ -119,6 +120,31 @@ func setupSignalHandling() (context.Context, context.CancelFunc) {
 }
 ```
 
+## Latency
+
+`Capture` and `Render` take a `period`:
+
+- `0`: shared mode at the Windows engine period, usually 10 ms. Other applications can use the device.
+- Anything else, such as `8*time.Millisecond`: exclusive mode at that period with 24-bit samples. Other applications cannot use the device.
+
+The lowest period that works depends on the driver and its buffer setting, and can be higher than the minimum the driver reports. If the `periods` count logged on exit is well below run time divided by period, or `gaps` or `dropouts` keep rising, use a longer period.
+
+`AudioStream` is a live buffer for one reader. Reading removes the audio, and old audio is dropped so latency cannot build up.
+
+Try both with your instrument, after setting the device names in `examples/main.go`:
+
+```sh
+go run ./examples
+go run ./examples -exclusive 8ms
+go run ./examples -asio 64
+```
+
+For playing live, use `PassthroughASIO`. It needs the ASIO driver of your audio interface and plays the mix of all inputs on every output, inside the driver's callback. Do not use it with an interface that has loopback inputs enabled, they would feed back. On a Focusrite USB interface the driver reports a 7.8 ms round trip at 64 frames and 5.5 ms at 32. The driver may keep the buffer size you choose for other applications too.
+
+```go
+err := record.PassthroughASIO("Focusrite USB ASIO", 64, ctx)
+```
+
 ## Platforms
 
 - Windows
@@ -148,7 +174,7 @@ import (
 func main() {
     stream := record.NewAudioStream()
     ctx := context.Background()
-    err := record.Capture(stream, "Microphone (Realtek High Definition Audio)", ctx)
+    err := record.Capture(stream, "Microphone (Realtek High Definition Audio)", 0, ctx)
     if err != nil {
         log.Fatal(err)
     }
@@ -172,7 +198,8 @@ import (
 func main() {
     stream := record.NewAudioStream()
     ctx := context.Background()
-    err := record.Render(stream, "Speakers (Realtek High Definition Audio)", ctx)
+    go record.Capture(stream, "Microphone (Realtek High Definition Audio)", 0, ctx)
+    err := record.Render(stream, "Speakers (Realtek High Definition Audio)", 0, ctx)
     if err != nil {
         log.Fatal(err)
     }
@@ -234,11 +261,12 @@ func main() {
 The `Capture` function captures audio from a specified device and exposes it as a stream.
 
 ```go
-func Capture(stream *AudioStream, deviceName string, ctx context.Context) error
+func Capture(stream *AudioStream, deviceName string, period time.Duration, ctx context.Context) error
 ```
 
 - `stream`: The `AudioStream` object to which the captured audio will be written.
 - `deviceName`: The name of the audio device to capture from.
+- `period`: See [Latency](#latency).
 - `ctx`: The context to control the capture process.
 
 ### Render
@@ -246,11 +274,12 @@ func Capture(stream *AudioStream, deviceName string, ctx context.Context) error
 The `Render` function renders audio to a specified device from a provided audio stream.
 
 ```go
-func Render(stream *AudioStream, deviceName string, ctx context.Context) error
+func Render(stream *AudioStream, deviceName string, period time.Duration, ctx context.Context) error
 ```
 
 - `stream`: The `AudioStream` object from which the audio will be read.
-- `deviceName`: The name of the audio device to render to.
+- `deviceName`: The name of the audio device to render to. It must use the same format as the stream.
+- `period`: See [Latency](#latency).
 - `ctx`: The context to control the rendering process.
 
 ### ListDevices
