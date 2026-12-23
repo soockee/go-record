@@ -13,6 +13,7 @@ import (
 	"unsafe"
 
 	"github.com/go-ole/go-ole"
+	"github.com/moutend/go-wca/pkg/wca"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
@@ -73,6 +74,7 @@ type asioSession struct {
 	driver      *asioDriver
 	in, out     [][2][]int32
 	outputReady bool
+	tap         *AudioStream // nil if nobody listens
 	reset       chan struct{}
 
 	last      time.Time
@@ -99,6 +101,10 @@ func asioBufferSwitch(index, _ uintptr) uintptr {
 	s := &asioCurrent
 	i := index & 1
 	mixToAll(s.out, s.in, int(i))
+	if s.tap != nil {
+		mix := s.out[0][i]
+		s.tap.Write(unsafe.Slice((*byte)(unsafe.Pointer(&mix[0])), len(mix)*4))
+	}
 	if s.outputReady {
 		s.driver.call(asioOutputReady)
 	}
@@ -150,13 +156,19 @@ func asioMessage(selector, value, _, _ uintptr) uintptr {
 
 // PassthroughASIO plays the mix of an ASIO driver's inputs on all its outputs
 // until ctx is cancelled. It mixes inside the driver's callback, so it adds no
-// latency of its own. bufferFrames is the size the driver should use;
-// smaller is faster but drops out sooner. Only one can run per process.
+// latency of its own. bufferFrames is the size the driver should use, or 0 for
+// the size set in its control panel; smaller is faster but drops out sooner. Only one can run per process.
+//
+// If tap is not nil, it receives the mix as mono 32-bit PCM, for example for a
+// tuner, and is closed at the end.
 //
 // shortcut: 32-bit integer samples only, convert when a driver uses another type.
 // shortcut: mixes every input, select one when an interface has loopback inputs,
 // which would feed back.
-func PassthroughASIO(driverName string, bufferFrames int, ctx context.Context) error {
+func PassthroughASIO(driverName string, bufferFrames int, tap *AudioStream, ctx context.Context) error {
+	if tap != nil {
+		defer tap.Close()
+	}
 	if !asioMu.TryLock() {
 		return errors.New("an ASIO driver is already running")
 	}
@@ -183,6 +195,9 @@ func PassthroughASIO(driverName string, bufferFrames int, ctx context.Context) e
 	if rc := d.call(asioGetBufferSize, uintptr(unsafe.Pointer(&minSize)), uintptr(unsafe.Pointer(&maxSize)),
 		uintptr(unsafe.Pointer(&preferred)), uintptr(unsafe.Pointer(&granularity))); rc != 0 {
 		return fmt.Errorf("failed to get ASIO buffer size: %s (%d)", d.lastError(), rc)
+	}
+	if bufferFrames == 0 {
+		bufferFrames = int(preferred)
 	}
 	if bufferFrames < int(minSize) || bufferFrames > int(maxSize) {
 		return fmt.Errorf("ASIO buffer size %d is outside the driver's range %d to %d", bufferFrames, minSize, maxSize)
@@ -217,7 +232,7 @@ func PassthroughASIO(driverName string, bufferFrames int, ctx context.Context) e
 	}
 	defer d.call(asioDisposeBuffers)
 
-	asioCurrent = asioSession{driver: d, reset: make(chan struct{}, 1)}
+	asioCurrent = asioSession{driver: d, tap: tap, reset: make(chan struct{}, 1)}
 	s := &asioCurrent
 	for _, info := range infos {
 		var b [2][]int32
@@ -241,6 +256,16 @@ func PassthroughASIO(driverName string, bufferFrames int, ctx context.Context) e
 		slog.Float64("rate", rate), slog.Any("latencyIn", latencyIn), slog.Any("latencyOut", latencyOut),
 		slog.String("roundTrip", fmt.Sprintf("%.1fms", float64(latencyIn+latencyOut)/rate*1000)))
 
+	if tap != nil {
+		tap.Start(wca.WAVEFORMATEX{
+			WFormatTag:      1, // WAVE_FORMAT_PCM
+			NChannels:       1,
+			NSamplesPerSec:  uint32(rate),
+			NAvgBytesPerSec: uint32(rate) * 4,
+			NBlockAlign:     4,
+			WBitsPerSample:  32,
+		})
+	}
 	if rc := d.call(asioStart); rc != 0 {
 		return fmt.Errorf("failed to start ASIO driver: %s (%d)", d.lastError(), rc)
 	}
@@ -256,6 +281,20 @@ func PassthroughASIO(driverName string, bufferFrames int, ctx context.Context) e
 	case <-s.reset:
 		return errors.New("ASIO driver settings changed, start again")
 	}
+}
+
+// ASIODrivers returns the names of the installed ASIO drivers. A driver can be
+// installed without its device being connected.
+func ASIODrivers() ([]string, error) {
+	key, err := registry.OpenKey(registry.LOCAL_MACHINE, `SOFTWARE\ASIO`, registry.ENUMERATE_SUB_KEYS)
+	if errors.Is(err, registry.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to list ASIO drivers: %w", err)
+	}
+	defer key.Close()
+	return key.ReadSubKeyNames(-1)
 }
 
 func openASIO(driverName string) (*asioDriver, error) {
