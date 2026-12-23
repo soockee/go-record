@@ -8,132 +8,109 @@ import (
 	"unsafe"
 
 	"github.com/go-ole/go-ole"
-
 	"github.com/moutend/go-wca/pkg/wca"
 )
 
-func Render(stream *AudioStream, deviceName string, ctx context.Context) error {
-	ac, err := SetupAudioClient(deviceName)
+// Render plays the stream on the device until ctx is cancelled or the stream is
+// closed. The device must use the stream's format. See Capture for period.
+//
+// shortcut: no resampling, so two devices with separate clocks drift and drop or
+// repeat a period now and then; resample when that must be inaudible.
+func Render(stream *AudioStream, deviceName string, period time.Duration, ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return nil
+	case <-stream.Done():
+		return nil
+	case <-stream.Ready():
+	}
+
+	uninit, err := initCOM(ole.COINIT_MULTITHREADED)
 	if err != nil {
-		return fmt.Errorf("failed to setup audio client: %w", err)
-	}
-	defer ac.Release()
-
-	var wfx *wca.WAVEFORMATEX
-	if err := ac.GetMixFormat(&wfx); err != nil {
-		return fmt.Errorf("failed to get mix format: %w", err)
-	}
-	slog.Debug("Mix format", slog.Any("wfx", wfx))
-
-	defer ole.CoTaskMemFree(uintptr(unsafe.Pointer(wfx)))
-
-	props := wca.AudioClientProperties{
-		CbSize:                uint32(unsafe.Sizeof(wca.AudioClientProperties{})),
-		AUDIO_STREAM_CATEGORY: wca.AudioCategory_Other,
-	}
-
-	if err := ac.SetClientProperties(&props); err != nil {
-		return fmt.Errorf("failed to set client properties: %w", err)
-	}
-
-	closestMatch := (&wca.WAVEFORMATEX{})
-	if err := ac.IsFormatSupported(wca.AUDCLNT_SHAREMODE_SHARED, wfx, &closestMatch); err != nil {
-		return fmt.Errorf("failed to check if format is supported: %w", err)
-	}
-
-	var defaultPeriod, minimumPeriod wca.REFERENCE_TIME
-	if err := ac.GetDevicePeriod(&defaultPeriod, &minimumPeriod); err != nil {
-		return fmt.Errorf("failed to get device period: %w", err)
-	}
-
-	latency := time.Duration(int(minimumPeriod) * 100)
-
-	// Initialize audio client in shared mode
-	if err := ac.Initialize(wca.AUDCLNT_SHAREMODE_SHARED, 0, minimumPeriod, 0, wfx, nil); err != nil {
-		return fmt.Errorf("failed to initialize audio client: %w", err)
-	}
-
-	var bufferFrames uint32
-	if err := ac.GetBufferSize(&bufferFrames); err != nil {
 		return err
+	}
+	defer uninit()
+
+	c, err := openClient(deviceName, ERender, period)
+	if err != nil {
+		return err
+	}
+	defer c.close()
+
+	if in := stream.Format(); in != c.format {
+		return fmt.Errorf("stream format %+v does not match device format %+v", in, c.format)
 	}
 
 	var arc *wca.IAudioRenderClient
-	if err := ac.GetService(wca.IID_IAudioRenderClient, &arc); err != nil {
-		return err
+	if err := c.ac.GetService(wca.IID_IAudioRenderClient, &arc); err != nil {
+		return fmt.Errorf("failed to get audio render client: %w", err)
 	}
 	defer arc.Release()
 
-	// Start audio rendering
-	if err := ac.Start(); err != nil {
+	defer raisePriority()()
+
+	// The device needs one period to play before its first event.
+	if err := writePeriod(stream, c, arc, new(int)); err != nil {
+		return err
+	}
+	if err := c.ac.Start(); err != nil {
 		return fmt.Errorf("failed to start audio client: %w", err)
 	}
-	defer ac.Stop()
+	defer c.ac.Stop()
 
-	<-stream.Ready()
-	loop(stream, ac, arc, latency, ctx, bufferFrames, wfx.NBlockAlign)
-	return nil
+	return renderLoop(ctx, stream, c, arc, period != 0)
 }
 
-func loop(stream *AudioStream, ac *wca.IAudioClient2, arc *wca.IAudioRenderClient, latency time.Duration, ctx context.Context, bufferFrames uint32, blockAlign uint16) error {
-	// Rendering loop
+// renderLoop must not allocate: a garbage collection pause here is audible.
+func renderLoop(ctx context.Context, stream *AudioStream, c *client, arc *wca.IAudioRenderClient, exclusive bool) error {
 	var (
-		data        *byte
-		padding     uint32
-		isRendering = true
-		offset      int
+		padding           uint32
+		periods, dropouts int
 	)
+	defer func() { slog.Info("Render stopped", slog.Int("periods", periods), slog.Int("dropouts", dropouts)) }()
 
-	for isRendering {
+	for {
 		select {
 		case <-ctx.Done():
-			slog.Info("Rendering cancelled")
-			isRendering = false
+			return nil
 		case <-stream.Done():
-			slog.Info("AudioStream closed")
-			isRendering = false
+			return nil
 		default:
-			streamData := stream.Read()
-			if len(streamData) == 0 {
+		}
+		if err := c.wait(); err != nil {
+			return err
+		}
+		// Exclusive mode hands over a whole buffer per event. In shared mode,
+		// queue one period instead of filling the buffer, which would add latency.
+		if !exclusive {
+			if err := c.ac.GetCurrentPadding(&padding); err != nil {
+				return fmt.Errorf("failed to get current padding: %w", err)
+			}
+			if padding >= c.periodFrames {
 				continue
-			}
-
-			if err := ac.GetCurrentPadding(&padding); err != nil {
-				slog.Error("Failed to get current padding", slog.Any("error", err))
-				return err
-			}
-			frames := bufferFrames - padding
-			if frames <= 0 {
-				time.Sleep(latency) // Avoid busy-waiting
-				continue
-			}
-
-			// Get render buffer
-			if err := arc.GetBuffer(frames, &data); err != nil {
-				slog.Error("Failed to get render buffer", slog.Any("error", err))
-				return err
-			}
-
-			// Optimize buffer copy
-			lim := int(frames) * int(blockAlign)
-			buflen := cap(streamData) - offset
-			if buflen < lim {
-				lim = buflen
-			}
-			copyToRenderBuffer(data, streamData[offset:offset+lim])
-			offset += lim
-
-			// Release buffer
-			if err := arc.ReleaseBuffer(frames, 0); err != nil {
-				slog.Error("Failed to release buffer", slog.Any("error", err))
-				return err
 			}
 		}
+		if err := writePeriod(stream, c, arc, &dropouts); err != nil {
+			return err
+		}
+		periods++
 	}
-	return nil
 }
 
-func copyToRenderBuffer(dst *byte, src []byte) {
-	dstBytes := unsafe.Slice((*byte)(dst), len(src))
-	copy(dstBytes, src)
+// writePeriod queues one period from the stream, or silence if too few are buffered.
+func writePeriod(stream *AudioStream, c *client, arc *wca.IAudioRenderClient, dropouts *int) error {
+	var data *byte
+	frames := c.periodFrames
+	if err := arc.GetBuffer(frames, &data); err != nil {
+		return fmt.Errorf("failed to get render buffer: %w", err)
+	}
+	var flags uint32
+	if !stream.Read(unsafe.Slice(data, int(frames)*int(c.format.NBlockAlign))) {
+		flags = wca.AUDCLNT_BUFFERFLAGS_SILENT
+		*dropouts++
+	}
+	if err := arc.ReleaseBuffer(frames, flags); err != nil {
+		return fmt.Errorf("failed to release render buffer: %w", err)
+	}
+	return nil
 }

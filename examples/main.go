@@ -2,20 +2,22 @@ package main
 
 import (
 	"context"
+	"flag"
 	"log/slog"
 	"os"
 	"os/signal"
 	"sync"
+	"time"
 
 	"github.com/soockee/go-record"
 )
 
 type AppConfig struct {
-	InputFile     string
-	TempFile      string
-	CaptureFile   string
 	CaptureDevice string
 	OutputDevice  string
+	Period        time.Duration
+	ASIODriver    string
+	ASIOFrames    int
 }
 
 func main() {
@@ -24,17 +26,28 @@ func main() {
 	})
 	slog.SetDefault(slog.New(h))
 
+	period := flag.Duration("exclusive", 0, "exclusive mode period such as 8ms: lower latency, but other apps cannot use the devices")
+	asio := flag.Int("asio", 0, "ASIO buffer size in frames such as 64: lowest latency, ignores -exclusive")
+	flag.Parse()
+
 	config := AppConfig{
-		InputFile:     "data-test/burning_alive.wav",
-		TempFile:      "data-test/output.wav",
-		CaptureFile:   "data-test/captured_wav",
 		CaptureDevice: "Analogue 1 + 2 (Focusrite USB Audio)",
 		OutputDevice:  "Speakers (Focusrite USB Audio)",
+		Period:        *period,
+		ASIODriver:    "Focusrite USB ASIO",
+		ASIOFrames:    *asio,
 		// CaptureDevice: "Microphone (Yeti Stereo Microphone)",
 	}
 
 	ctx, cancel := setupSignalHandling()
 	defer cancel()
+	if config.ASIOFrames != 0 {
+		if err := record.PassthroughASIO(config.ASIODriver, config.ASIOFrames, ctx); err != nil {
+			slog.Error("ASIO passthrough", slog.Any("error", err))
+			os.Exit(1)
+		}
+		return
+	}
 	runTasks(ctx, cancel, config)
 }
 
@@ -46,10 +59,10 @@ func runTasks(ctx context.Context, cancel context.CancelFunc, config AppConfig) 
 		Task func(context.Context) error
 	}{
 		{"Audio Capture Stream", func(ctx context.Context) error {
-			return record.Capture(audiostream, config.CaptureDevice, ctx)
+			return record.Capture(audiostream, config.CaptureDevice, config.Period, ctx)
 		}},
 		{"Audio Rendering", func(ctx context.Context) error {
-			return record.Render(audiostream, config.OutputDevice, ctx)
+			return record.Render(audiostream, config.OutputDevice, config.Period, ctx)
 		}},
 	}
 
