@@ -2,7 +2,7 @@
 
 ## Project
 
-`go-record` is a reusable Go library for Windows WASAPI capture and rendering. Keep its public API and documented behavior compatible unless the issue explicitly requests a breaking change.
+`go-record` is a reusable Go library for Windows WASAPI capture and rendering. Breaking changes to the public API and documented behavior are allowed; backward compatibility is not required.
 
 ## Toolchain and validation
 
